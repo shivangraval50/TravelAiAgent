@@ -1,12 +1,15 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Union
+import pandas as pd
 from langchain_google_genai import GoogleGenerativeAI
 import os
 import re
+import openpyxl
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 load_dotenv()
+
 
 app = FastAPI()
 
@@ -112,11 +115,101 @@ class AdditionalInfo(BaseModel):
     Budget_Allocation_Recommendations: Dict[str, str]
     Special_Considerations: List[str]
 
-class TravelResponse(BaseModel):
-    itinerary: Optional[List[Union[DayItinerary, AdditionalInfo]]] = None
-    activities: Optional[List[str]] = None
+class HotelRoom(BaseModel):
+    type: str
+    price: float
 
-# Helper Functions
+class HotelInfo(BaseModel):
+    name: str
+    rooms: List[HotelRoom]
+    amenities: List[str]
+    overview: str
+
+class Activity(BaseModel):
+    time: str
+    activity: str
+
+class DayItinerary(BaseModel):
+    day: str
+    hotel: HotelInfo
+    activities: List[Activity]
+    Transportation_Recommendations: Optional[List[TransportationRecommendation]] = None
+    Budget_Allocation_Recommendations: Optional[Dict[str, str]] = None
+    Special_Considerations: Optional[List[str]] = None
+
+class TravelResponse(BaseModel):
+    itinerary: List[DayItinerary]
+    hotels: List[HotelInfo]
+    activities: List[str]
+
+
+def load_hotel_data():
+    """Load hotel data from Excel file"""
+    try:
+        df = pd.read_excel("Hotels.xlsx")
+        # Print the columns to debug
+        print("Available columns in Excel file:", df.columns.tolist())
+        return df
+    except Exception as e:
+        print(f"Error loading hotel data: {e}")
+        print(f"Current working directory: {os.getcwd()}")
+        return None
+
+
+
+def format_hotel_data(hotel_df: pd.DataFrame, star_rating: int) -> List[HotelInfo]:
+    """Format hotel data according to the structure, matching room types with their corresponding prices"""
+    try:
+        filtered_hotels = hotel_df[hotel_df['Star'] == star_rating].copy()
+        
+        hotels_list = []
+        for _, row in filtered_hotels.iterrows():
+            try:
+                # Parse room types
+                room_types = [type.strip() for type in row['RoomTypes'].split(',')]
+                
+                # Get all price columns (Price1, Price2, etc.)
+                price_columns = [col for col in row.index if col.startswith('Price') and not pd.isna(row[col])]
+                prices = [float(row[price_col]) for price_col in price_columns]
+                
+                # Create room objects by pairing types with prices
+                # Make sure we have matching number of prices and room types
+                rooms = []
+                for i, room_type in enumerate(room_types):
+                    # Use corresponding price if available, otherwise use last available price
+                    price = prices[i] if i < len(prices) else prices[-1]
+                    rooms.append(
+                        HotelRoom(
+                            type=room_type,
+                            price=price
+                        )
+                    )
+                
+                # Parse amenities
+                amenities = [amenity.strip() for amenity in row['Amenities'].split(',')]
+                
+                hotel = HotelInfo(
+                    name=row['HotelName'],
+                    rooms=rooms,
+                    amenities=amenities,
+                    overview=row.get('Overview', 'No overview available')
+                )
+                hotels_list.append(hotel)
+                
+            except Exception as e:
+                print(f"Error processing hotel row: {e}")
+                print(f"Row data: {row}")
+                continue
+        
+        return hotels_list
+    except Exception as e:
+        print(f"Error in format_hotel_data: {e}")
+        print(f"DataFrame columns: {hotel_df.columns}")
+        return []
+
+
+
+
 def generate_activities_prompt(destination: str, categories: List[str]) -> str:
     return f"""
     Please provide a comprehensive list of all possible activities and attractions in {destination}. 
@@ -129,7 +222,7 @@ def generate_activities_prompt(destination: str, categories: List[str]) -> str:
     Format the response as a Python list of strings, with each activity as a separate item.
     """
 
-def parse_itinerary_response(llm_response: str) -> List[Union[Dict, Dict]]:
+def parse_itinerary_response(llm_response: str, selected_hotel: HotelInfo) -> List[DayItinerary]:
     sections = llm_response.split('\n\n')
     itinerary = []
     current_day = None
@@ -142,56 +235,52 @@ def parse_itinerary_response(llm_response: str) -> List[Union[Dict, Dict]]:
         # Handle day sections
         if section.startswith('**Day'):
             if current_day:
-                itinerary.append(current_day)
+                # Add hotel and any special sections to the current day
+                current_day["hotel"] = selected_hotel
+                if special_section:
+                    current_day.update(special_section)
+                itinerary.append(DayItinerary(**current_day))
+                special_section = {}
             
             day_title = section.split('\n')[0].strip('*').strip()
             current_day = {
                 "day": day_title,
-                "activities": []
+                "activities": [],
+                "Transportation_Recommendations": None,
+                "Budget_Allocation_Recommendations": None,
+                "Special_Considerations": None
             }
             
-            # Updated regex pattern to better match the LLM's output format
             activities = re.findall(r'\* \*\*([\w\s]+):\*\* (.*?)(?=\n|$)', section, re.DOTALL)
             if not activities:
-                # Alternative pattern if the first one doesn't match
                 activities = re.findall(r'\*\*([\w\s]+):\*\* (.*?)(?=\n(?:\*|$)|$)', section, re.DOTALL)
             
             for time, activity in activities:
-                current_day["activities"].append({
-                    "time": time.strip(),
-                    "activity": activity.strip()
-                })
+                current_day["activities"].append(Activity(
+                    time=time.strip(),
+                    activity=activity.strip()
+                ))
         
-        # Handle Transportation Recommendations
+        # Handle special sections
         elif 'Transportation Recommendations' in section:
             transport_items = re.findall(r'\* (.*?)(?=\n|$)', section)
-            if not transport_items:
-                transport_items = re.findall(r'(?<=:)\s*(.*?)(?=\n|$)', section)
-            
             special_section["Transportation_Recommendations"] = [
-                {"mode": item.split(':', 1)[0].strip() if ':' in item else item,
-                 "route": item.split(':', 1)[1].strip() if ':' in item else ""} 
+                TransportationRecommendation(
+                    mode=item.split(':', 1)[0].strip(),
+                    route=item.split(':', 1)[1].strip() if ':' in item else ""
+                )
                 for item in transport_items if item.strip()
             ]
         
-        # Handle Budget Allocation
         elif 'Budget Allocation' in section:
-            # Try to match either bullet points or plain text format
             budget_items = re.findall(r'\* (.*?): (.*?)(?=\n|$)', section)
-            if not budget_items:
-                budget_items = re.findall(r'([\w\s]+): ([\d,]+\s*(?:INR|USD|EUR))', section)
-            
             special_section["Budget_Allocation_Recommendations"] = {
                 item[0].strip().replace(" ", "_"): item[1].strip()
                 for item in budget_items if len(item) == 2
             }
         
-        # Handle Special Considerations
         elif 'Special Considerations' in section:
             considerations = re.findall(r'\* (.*?)(?=\n|$)', section)
-            if not considerations:
-                considerations = section.split('\n')[1:]  # Skip the header
-            
             special_section["Special_Considerations"] = [
                 consid.strip('* ').strip()
                 for consid in considerations 
@@ -200,17 +289,87 @@ def parse_itinerary_response(llm_response: str) -> List[Union[Dict, Dict]]:
 
     # Add the last day if exists
     if current_day:
-        itinerary.append(current_day)
-    
-    # Only add special section if it has content
-    if any(special_section.values()):
-        itinerary.append(special_section)
+        current_day["hotel"] = selected_hotel
+        if special_section:
+            current_day.update(special_section)
+        itinerary.append(DayItinerary(**current_day))
 
-    # Debug print to see the raw LLM response
-    print("Raw LLM Response:")
-    print(llm_response)
-    
     return itinerary
+
+
+
+def generate_enhanced_prompt(trip_details: TripDetails, activities: List[str], hotels: List[HotelInfo]) -> str:
+    """
+    Enhanced prompt that includes hotel information
+    """
+    hotels_info = "\n".join([
+        f"- {hotel.name}"
+        f"\n  RoomTypes: {', '.join(room.type for room in hotel.rooms)}"
+        f"\n  Amenities: {', '.join(hotel.amenities)}"
+        f"\n  Price per night: {hotel.rooms[0].price if hotel.rooms else 'N/A'}"
+        for hotel in hotels[:3]  # Show top 3 hotels in prompt
+    ])
+
+
+    base_prompt = f"""
+    Create a detailed travel itinerary for a trip to {trip_details.destination} from {trip_details.dateOfTravel.from_} to {trip_details.dateOfTravel.to}. 
+
+    Available {trip_details.hotelType.star}-star Hotels:
+    {hotels_info}
+
+    Please format the output exactly as shown in this example:
+
+    **Day 1 (YYYY-MM-DD)**
+    * **Morning:** Activity description here
+    * **Afternoon:** Activity description here
+    * **Evening:** Activity description here
+    * **Dinner:** Restaurant recommendation here
+
+    Consider these preferences and requirements:
+    Trip Categories: {', '.join(cat for cat, val in trip_details.category.dict().items() if val)}
+    Group Size: {trip_details.numberOfPeople.adults} adults, {trip_details.numberOfPeople.children} children, {trip_details.numberOfPeople.infants} infants
+    Transportation Preferences: {', '.join(mode for mode, val in trip_details.travelBy.dict().items() if val)}
+    Budget: {trip_details.userDetails.budget}
+    Dietary Preferences: {"vegetarian" if trip_details.mealsType.veg else "non-vegetarian"}
+    Additional Requirements: {trip_details.extraRequirements}
+    """
+    
+    activities_context = "\nRecommended activities for this destination:\n" + "\n".join(
+        f"* {activity}" for activity in activities[:10]
+    )
+    
+    return f"""
+    {base_prompt}
+
+    {activities_context}
+
+    Please incorporate some of these recommended activities into the itinerary where appropriate, 
+    considering the following:
+    1. The activities should fit well with the daily schedule
+    2. They should align with the specified trip categories
+    3. They should be within the specified budget
+    4. They should be suitable for the group composition
+    5. They should account for meal preferences and requirements
+
+    After the day-by-day itinerary, please include:
+
+    **Transportation Recommendations:**
+    * Mode: Details
+    * Mode: Details
+
+    **Budget Allocation Recommendations:**
+    * Hotel: Estimated {hotels[0].rooms[0].price if hotels and hotels[0].rooms else 'N/A'} per night
+    * Flights: Amount
+    * Transportation: Amount
+    * Activities: Amount
+    * Food: Amount
+    * Miscellaneous: Amount
+
+    **Special Considerations:**
+    * Consideration 1
+    * Consideration 2
+    * Consideration 3
+    """
 
 def parse_llm_activities(llm_response: str) -> List[str]:
     """
@@ -302,6 +461,7 @@ def generate_llm_prompt(trip_details: TripDetails) -> str:
     * Consideration 2
     * Consideration 3
     """
+    
 
 def setup_llm():
     return GoogleGenerativeAI(
@@ -310,41 +470,31 @@ def setup_llm():
         temperature=0.2
     )
 
-def generate_enhanced_prompt(trip_details: TripDetails, activities: List[str]) -> str:
-    """
-    Generates an enhanced prompt that incorporates both trip details and selected activities
-    to create a more cohesive itinerary.
-    """
-    base_prompt = generate_llm_prompt(trip_details)
-    
-    # Add activities context to the prompt
-    activities_context = "\nRecommended activities for this destination:\n" + "\n".join(
-        f"* {activity}" for activity in activities[:10]  # Limit to top 10 activities
-    )
-    
-    return f"""
-    {base_prompt}
-
-    {activities_context}
-
-    Please incorporate some of these recommended activities into the itinerary where appropriate, 
-    considering the following:
-    1. The activities should fit well with the daily schedule
-    2. They should align with the specified trip categories
-    3. They should be within the specified budget
-    4. They should be suitable for the group composition
-    5. They should account for meal preferences and requirements
-
-    Follow the same output format as specified in the base prompt.
-    """
 
 # API Endpoints
 @app.post("/generate-travel-plan", response_model=TravelResponse)
 async def generate_travel_plan(request: TravelRequest):
     try:
+        # Load hotel data
+        hotels_df = load_hotel_data()
+        if hotels_df is None:
+            raise HTTPException(status_code=500, detail="Failed to load hotel data")
+        
+        # Format hotels according to new structure
+        formatted_hotels = format_hotel_data(
+            hotels_df,
+            request.tripDetails.hotelType.star
+        )
+        
+        if not formatted_hotels:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No {request.tripDetails.hotelType.star}-star hotels found matching your criteria"
+            )
+        
+        # Setup LLM and generate activities
         llm = setup_llm()
         
-        # Generate activities first
         categories = [cat for cat, val in request.tripDetails.category.dict().items() if val]
         activities_prompt = generate_activities_prompt(
             request.tripDetails.destination, 
@@ -353,20 +503,31 @@ async def generate_travel_plan(request: TravelRequest):
         activities_response = llm(activities_prompt)
         activities_list = parse_llm_activities(activities_response)
         
-        # Generate itinerary incorporating the activities
+        # Select first hotel for itinerary
+        selected_hotel = formatted_hotels[0]
+        
+        # Generate itinerary
         itinerary_prompt = generate_enhanced_prompt(
             request.tripDetails,
-            activities_list
+            activities_list,
+            formatted_hotels
         )
         itinerary_response = llm(itinerary_prompt)
-        parsed_itinerary = parse_itinerary_response(itinerary_response)
+        parsed_itinerary = parse_itinerary_response(itinerary_response, selected_hotel)
         
         return TravelResponse(
-            activities=activities_list,
-            itinerary=parsed_itinerary
+            itinerary=parsed_itinerary,
+            hotels=formatted_hotels,
+            activities=activities_list
         )
+        
     except Exception as e:
+        print(f"Error in generate_travel_plan: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+
+
 
 @app.get("/health")
 async def health_check():
